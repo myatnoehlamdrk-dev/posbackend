@@ -7,6 +7,7 @@ use App\Http\Resources\ShopResource;
 use App\Http\Resources\UserResource;
 use App\Mail\OtpMail;
 use App\Mail\ShopOwnerNoticeMail;
+use App\Models\FcmToken;
 use App\Models\Shop;
 use App\Models\User;
 use App\Rules\MyanmarNrc;
@@ -161,13 +162,23 @@ class AuthController extends Controller
         // EmailVerificationController. Previously written to
         // `password_reset_tokens` alongside password-reset codes, so the two
         // flows for one address overwrote each other. Deliberately outside the
-        // transaction: a mail server that cannot be reached must not roll back
-        // an account that was otherwise created.
-        $this->otp->send(
-            $user->email,
-            OtpService::VERIFICATION_TABLE,
-            new OtpMail(OtpMail::PURPOSE_VERIFICATION),
-        );
+        // transaction and caught: a mail provider that cannot be reached must
+        // not roll back -- or 500 -- an account that was otherwise created.
+        // The client still opens the verify screen, where "Resend" reports a
+        // send failure it actually sees instead of leaving a dead form.
+        try {
+            $this->otp->send(
+                $user->email,
+                OtpService::VERIFICATION_TABLE,
+                new OtpMail(OtpMail::PURPOSE_VERIFICATION),
+            );
+        } catch (\Throwable $e) {
+            Log::warning('Verification OTP failed to send after registration.', [
+                'user_id' => $user->id,
+                'email' => $user->email,
+                'error' => $e->getMessage(),
+            ]);
+        }
 
         // Heads-up to the shop's owner address, which belongs to the shop and
         // not to the account: `shop.ownerInformation.email` is a free-typed
@@ -419,6 +430,22 @@ class AuthController extends Controller
 
     public function logout(Request $request): JsonResponse
     {
+        $validated = $request->validate([
+            'fcm_token' => ['nullable', 'string'],
+            'device_id' => ['nullable', 'string'],
+        ]);
+
+        if (! empty($validated['fcm_token'])) {
+            FcmToken::where('token', $validated['fcm_token'])
+                ->update(['active' => false]);
+        }
+
+        if (! empty($validated['device_id'])) {
+            FcmToken::where('user_id', $request->user()->id)
+                ->where('device_id', $validated['device_id'])
+                ->update(['active' => false]);
+        }
+
         $request->user()->currentAccessToken()->delete();
 
         return response()->json(['message' => 'Logged out successfully.']);
@@ -432,7 +459,10 @@ class AuthController extends Controller
      */
     public function logoutAll(Request $request): JsonResponse
     {
-        $request->user()->tokens()->delete();
+        $user = $request->user();
+        $user->tokens()->delete();
+
+        FcmToken::where('user_id', $user->id)->update(['active' => false]);
 
         return response()->json(['message' => 'Signed out of all devices.']);
     }
