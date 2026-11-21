@@ -222,17 +222,37 @@ trait DashboardTableQueries
                 'products.created_at as product_created_at',
                 'users.name as creator_name',
             )
-            ->orderByDesc('products.created_at');
+            // Oldest first: on the risk matrix the most idle product is the one
+            // that needs clearing, so the first page already holds the worst
+            // rows rather than the newest additions.
+            ->orderBy('products.created_at');
 
         $paginator = $query->paginate($perPage, ['*'], 'page', $page);
 
-        $paginator->getCollection()->transform(fn ($row) => [
-            'id' => $row->product_id,
-            'name' => $row->product_name,
-            'price' => $this->firstVariantPrice($row->product_variants),
-            'creator_name' => $row->creator_name ?? '',
-            'created_at' => $row->product_created_at,
-        ]);
+        // Stock and idle age are not columns on this select: stock has to be
+        // computed by the same calculator the dashboard uses (simple / bundle /
+        // variant), and "idle" is the gap between creation and today. One extra
+        // product query per page avoids an N+1 across the rows.
+        $products = Product::whereIn('id', $paginator->getCollection()->pluck('product_id'))
+            ->get()
+            ->keyBy('id');
+
+        $paginator->getCollection()->transform(function ($row) use ($products) {
+            $product = $products->get($row->product_id);
+            $createdAt = $row->product_created_at
+                ? Carbon::parse($row->product_created_at)
+                : null;
+
+            return [
+                'id' => $row->product_id,
+                'name' => $row->product_name,
+                'price' => $this->firstVariantPrice($row->product_variants),
+                'stock' => $product?->getAvailableStock() ?? 0,
+                'days_idle' => $createdAt ? max(0, (int) $createdAt->diffInDays(now())) : 0,
+                'creator_name' => $row->creator_name ?? '',
+                'created_at' => $row->product_created_at,
+            ];
+        });
 
         return $paginator;
     }
@@ -263,6 +283,7 @@ trait DashboardTableQueries
             return [[
                 'id' => $product->id,
                 'name' => $product->name,
+                'image' => $product->image ?? '',
                 'size' => (string) $product->size,
                 'color' => (string) $product->color,
                 'stock' => $product->getAvailableStock(),
@@ -275,6 +296,7 @@ trait DashboardTableQueries
             $rows[] = [
                 'id' => $product->id,
                 'name' => $product->name,
+                'image' => $product->image ?? '',
                 'size' => (string) ($variant['size'] ?? ''),
                 'color' => (string) ($variant['color'] ?? ''),
                 'stock' => (int) ($variant['quantity'] ?? 0),
