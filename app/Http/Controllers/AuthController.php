@@ -2,10 +2,12 @@
 
 namespace App\Http\Controllers;
 
+use App\Enums\MembershipStatus;
 use App\Enums\UserRole;
 use App\Http\Resources\ShopResource;
 use App\Http\Resources\UserResource;
 use App\Mail\OtpMail;
+use App\Mail\ShopMemberMail;
 use App\Mail\ShopOwnerNoticeMail;
 use App\Models\FcmToken;
 use App\Models\Shop;
@@ -89,8 +91,21 @@ class AuthController extends Controller
         // `role` is deliberately absent from the validated payload. It used to
         // be accepted from the request and written straight through, which let
         // anyone POST `{"role": "admin"}` at this endpoint and walk into the
-        // admin group on their first sign-in. Roles are assigned by an admin
-        // through the admin endpoints, never by the registrant.
+        // admin group on their first sign-in. Roles are assigned by the server
+        // -- `owner` for whoever creates the shop, `cashier` for a link request
+        // until a manager approves it -- and never by the registrant. Installed
+        // builds still send a `role` field; it is ignored, not rejected, so
+        // they keep working.
+        //
+        // A sign-up must resolve to a shop: either it creates one (and becomes
+        // its owner) or it links to an existing one. Without that rule an
+        // account could exist with no shop at all, which every screen then
+        // renders as an empty dashboard.
+        if (($data['shopId'] ?? null) === null && ! isset($data['shop'])) {
+            throw ValidationException::withMessages([
+                'shop' => ['Choose the shop you belong to, or create one.'],
+            ]);
+        }
 
         // The logo is resolved before the transaction opens: uploading to ImgBB
         // is an outbound HTTP call, and holding a write transaction across it
@@ -100,7 +115,14 @@ class AuthController extends Controller
             ? $this->resolveShopLogo($request, $data['shop'])
             : null;
 
-        [$user, $shop] = DB::transaction(function () use ($data, $shopLogo) {
+        // First account of a new shop owns it; a link request waits for the
+        // owner to approve. The flag exists only as a rollout escape hatch for
+        // terminals that have not received the build with the approval screens
+        // yet -- with it off, linking behaves as it did before this change.
+        $creatingShop = ($data['shopId'] ?? null) === null && isset($data['shop']);
+        $approvalRequired = (bool) config('security.membership_approval', true);
+
+        [$user, $shop] = DB::transaction(function () use ($data, $shopLogo, $creatingShop, $approvalRequired) {
             $shop = null;
             $shopId = $data['shopId'] ?? null;
 
@@ -126,7 +148,7 @@ class AuthController extends Controller
                 ]);
             }
 
-            if ($shopId === null && isset($data['shop'])) {
+            if ($creatingShop) {
                 $shop = Shop::create([
                     'shop_image' => $shopLogo,
                     'shop_name' => $this->uniqueShopName($data['shop']['name']),
@@ -145,7 +167,15 @@ class AuthController extends Controller
                 'password' => Hash::make($data['password']),
                 'phone' => $data['phone'] ?? null,
                 'social' => $data['social'] ?? null,
-                'role' => UserRole::CASHIER->value,
+                // Server-assigned: the creator owns the shop, a link request
+                // starts at the bottom of the ladder. Never read from the body.
+                'role' => $creatingShop ? UserRole::OWNER->value : UserRole::CASHIER->value,
+                // `status` is the membership state. A creator is immediately a
+                // member (subject only to email verification); a link request
+                // is pending until the owner or a manager approves it.
+                'status' => $creatingShop || ! $approvalRequired
+                    ? MembershipStatus::ACTIVE->value
+                    : MembershipStatus::PENDING->value,
                 'address' => $data['address'] ?? null,
                 'nrc_no' => MyanmarNrc::normalize($data['nrc'] ?? null),
                 'billing_way' => $data['billingWay'] ?? null,
@@ -154,6 +184,14 @@ class AuthController extends Controller
                 'shop_id' => $shopId,
                 'is_verified' => false,
             ]);
+
+            // Ownership is this column, not the role string. Written after the
+            // user row so the foreign key has something to point at, and inside
+            // the same transaction so a failed account insert also removes the
+            // shop rather than leaving an ownerless one behind.
+            if ($creatingShop) {
+                $shop->update(['owner_user_id' => $user->id]);
+            }
 
             return [$user, $shop];
         });
@@ -204,14 +242,46 @@ class AuthController extends Controller
             }
         }
 
+        // A link request is visible to the owner in the app; this mail is the
+        // nudge for an owner who is not staring at Settings. Addressed to the
+        // owning account (`shops.owner_user_id`), not the free-typed
+        // `owner_email` field, which may belong to somebody else entirely.
+        // Failures are logged and swallowed: the request already exists, and an
+        // unreachable mail host must not fail a sign-up.
+        if ($user->isPendingMember()) {
+            $targetShop = Shop::with('ownerUser')->find($user->shop_id);
+            $recipient = $targetShop?->ownerUser?->email ?? $targetShop?->owner_email;
+
+            if (filled($recipient)) {
+                try {
+                    Mail::to($recipient)->send(new ShopMemberMail(
+                        ShopMemberMail::PURPOSE_REQUESTED,
+                        (string) ($targetShop?->shop_name ?? ''),
+                        $user->name,
+                    ));
+                } catch (\Throwable $e) {
+                    Log::warning('Join request email failed to send to the shop owner.', [
+                        'shop_id' => $user->shop_id,
+                        'user_id' => $user->id,
+                        'error' => $e->getMessage(),
+                    ]);
+                }
+            }
+        }
+
         return response()->json([
-            'message' => 'Registration successful. Please verify your email.',
+            'message' => $user->isPendingMember()
+                ? 'Registration successful. The shop owner must approve your request before you can sign in.'
+                : 'Registration successful. Please verify your email.',
             'email' => $data['email'],
             'id' => (string) $user->id,
             'fullName' => $user->name,
             'shopId' => $user->shop_id !== null ? (string) $user->shop_id : null,
+            'membershipStatus' => $user->membershipStatus()->value,
+            'requiresApproval' => $user->isPendingMember(),
             'shop' => $shop !== null ? new ShopResource($shop) : null,
         ], 201);
+
     }
 
     /**
@@ -392,6 +462,45 @@ class AuthController extends Controller
             ]);
         }
 
+        // Membership is decided before `active_status`, because a rejection
+        // clears both: "your account is inactive, contact the administrator"
+        // is the wrong story for somebody whose shop declined them. A member
+        // the owner later disabled keeps `status = active`, so they still get
+        // the inactive message below.
+        //
+        // No token is issued here. A pending account must not be able to reach
+        // a single shop endpoint, and a token with a "pending" ability would
+        // still be a token to protect.
+        if (! $user->isActiveMember()) {
+            $rejected = $user->membershipStatus() === MembershipStatus::REJECTED;
+
+            // Tokens can only exist here if the account was a member before
+            // (or was flipped to pending by hand). Revoke them either way.
+            $user->tokens()->delete();
+            FcmToken::where('user_id', $user->id)->update(['active' => false]);
+
+            $this->loginAttempts->record(
+                $request,
+                $user,
+                $data['email'],
+                false,
+                $rejected ? 'membership_rejected' : 'membership_pending',
+                $deviceName,
+            );
+
+            return response()->json([
+                'code' => $rejected ? 'membership_rejected' : 'membership_pending',
+                'message' => $rejected
+                    ? 'This account was not approved for the shop.'
+                    : 'This account is waiting for the shop owner to approve it.',
+                'shop' => $user->shop_id === null ? null : [
+                    'id' => (string) $user->shop_id,
+                    'name' => (string) ($user->shop?->shop_name ?? ''),
+                    'ownerName' => (string) ($user->shop?->owner_name ?? ''),
+                ],
+            ], 403);
+        }
+
         if (! $user->active_status) {
             // Treated exactly like a deactivation: the tokens issued before
             // this moment must die with the account, otherwise a dismissed
@@ -426,6 +535,53 @@ class AuthController extends Controller
             'access_token' => $token,
             'token_type' => 'Bearer',
         ]));
+    }
+
+    /**
+     * Withdraw a pending join request.
+     *
+     * Deliberately unauthenticated: a pending account cannot log in, so it has
+     * no bearer token to present. The email/password pair is the proof, checked
+     * with the same hash comparison as login, and the route carries the login
+     * throttle so this cannot be used to brute-force an address.
+     *
+     * Marks the account rejected and inactive, which lets the existing
+     * registration logic park the email and free it for a fresh sign-up.
+     */
+    public function withdrawMembershipRequest(Request $request): JsonResponse
+    {
+        $data = $request->validate([
+            'email' => ['required', 'email'],
+            'password' => ['required', 'string'],
+        ]);
+
+        $user = User::where('email', $data['email'])->first();
+
+        if (! $user || ! Hash::check($data['password'], $user->password)) {
+            throw ValidationException::withMessages([
+                'email' => ['The provided credentials are incorrect.'],
+            ]);
+        }
+
+        if (! $user->isPendingMember()) {
+            throw ValidationException::withMessages([
+                'email' => ['There is no pending shop request for this account.'],
+            ]);
+        }
+
+        DB::transaction(function () use ($user): void {
+            $user->update([
+                'status' => MembershipStatus::REJECTED->value,
+                'active_status' => false,
+            ]);
+
+            $user->tokens()->delete();
+            FcmToken::where('user_id', $user->id)->update(['active' => false]);
+        });
+
+        return response()->json([
+            'message' => 'Your request was withdrawn. You can register again with this email.',
+        ]);
     }
 
     public function logout(Request $request): JsonResponse

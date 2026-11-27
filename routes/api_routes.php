@@ -8,6 +8,13 @@ if (! function_exists('pos_define_api_routes')) {
         Route::middleware('throttle:auth')->prefix('auth')->group(function () {
             Route::post('/register', [App\Http\Controllers\AuthController::class, 'register']);
             Route::middleware('throttle:login')->post('/login', [App\Http\Controllers\AuthController::class, 'login']);
+            // Unauthenticated by necessity: a pending account cannot log in and
+            // therefore has no token to withdraw with. Credentials + throttle
+            // are the proof; see AuthController@withdrawMembershipRequest.
+            Route::middleware('throttle:login')->post(
+                '/membership-request/withdraw',
+                [App\Http\Controllers\AuthController::class, 'withdrawMembershipRequest']
+            );
             Route::post('/register/send-otp', [App\Http\Controllers\EmailVerificationController::class, 'sendOtp']);
             Route::post('/register/verify-otp', [App\Http\Controllers\EmailVerificationController::class, 'verifyOtp']);
             Route::post('/forgot-password/send-otp', [App\Http\Controllers\PasswordResetController::class, 'sendOtp']);
@@ -31,6 +38,17 @@ if (! function_exists('pos_define_api_routes')) {
             Route::apiResource('suppliers', App\Http\Controllers\SupplierController::class);
             Route::apiResource('shops', App\Http\Controllers\ShopController::class)->except(['index']);
             Route::patch('shops/{shop}', [App\Http\Controllers\ShopController::class, 'update']);
+
+            // Shop membership: the shop is resolved from the token, never from
+            // these routes. `shop/members` is a separate prefix from the
+            // `shops` resource so `shops/{shop}` cannot shadow it.
+            Route::prefix('shop/members')->group(function () {
+                Route::get('/', [App\Http\Controllers\ShopMemberController::class, 'index']);
+                Route::post('{user}/approve', [App\Http\Controllers\ShopMemberController::class, 'approve']);
+                Route::post('{user}/reject', [App\Http\Controllers\ShopMemberController::class, 'reject']);
+                Route::patch('{user}', [App\Http\Controllers\ShopMemberController::class, 'update']);
+                Route::delete('{user}', [App\Http\Controllers\ShopMemberController::class, 'destroy']);
+            });
             Route::apiResource('packages', App\Http\Controllers\PackageController::class);
             Route::get('products/search', [App\Http\Controllers\ProductController::class, 'search']);
             Route::get('products/latest', [App\Http\Controllers\ProductController::class, 'latest']);

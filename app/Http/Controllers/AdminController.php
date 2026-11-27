@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Enums\MembershipStatus;
 use App\Enums\UserRole;
 use App\Http\Requests\ApproveUserRequest;
 use App\Http\Resources\ShopResource;
@@ -162,6 +163,11 @@ class AdminController extends Controller
     {
         $user->update([
             'active_status' => true,
+            // A platform admin approving an account also clears the shop-level
+            // membership gate, so the member can actually sign in. The shop
+            // owner is still the authority for who belongs in their shop; this
+            // endpoint is the recovery path when the owner is unreachable.
+            'status' => MembershipStatus::ACTIVE->value,
             'shop_id' => $request->input('shop_id'),
         ]);
 
@@ -210,6 +216,15 @@ class AdminController extends Controller
         ]);
 
         $role = UserRole::from($data['role']);
+
+        // Shop ownership is not a role an admin should be able to hand out from
+        // the platform console: it is bound to `shops.owner_user_id`, and
+        // setting the string alone would create an "owner" with no shop to own.
+        if ($role === UserRole::OWNER) {
+            throw ValidationException::withMessages([
+                'role' => ['Shop owners are assigned by the shop itself, not from here.'],
+            ]);
+        }
 
         // Demoting an admin who is making the request would lock them out of
         // the very screen they are standing on, and an account that can strip

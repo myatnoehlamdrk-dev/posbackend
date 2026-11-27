@@ -21,6 +21,8 @@ class UserResource extends JsonResource
             'role' => $this->role,
             'address' => $this->address,
             'status' => $this->status,
+            // Normalised: legacy rows have `status = null` and are active.
+            'membershipStatus' => $this->membershipStatus()->value,
             'nrcNo' => $this->nrc_no,
             'billingWay' => $this->billing_way,
             'dateOfBirth' => $this->date_of_birth?->format('Y-m-d'),

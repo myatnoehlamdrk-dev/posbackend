@@ -43,6 +43,18 @@ class ShopController extends Controller
 
     public function store(Request $request): JsonResponse
     {
+        $user = $request->user();
+
+        // A shop is created during registration, in the same transaction as its
+        // owner. This route stays for admin/tooling, but it must not hand a
+        // second shop to somebody who already belongs to one: `users.shop_id`
+        // is a single FK, so a second shop would be ownerless and unreachable.
+        if ($user->shop_id !== null) {
+            return response()->json([
+                'message' => 'You already belong to a shop.',
+            ], 403);
+        }
+
         $data = $request->validate([
             'logoUrl' => ['nullable', 'string'],
             'name' => ['required', 'string', 'max:255'],
@@ -64,18 +76,31 @@ class ShopController extends Controller
             'owner_phone' => $data['ownerInformation']['phone'] ?? null,
         ]);
 
-        return response()->json(new ShopResource($shop), 201);
+        // Whoever creates the shop owns it, exactly as on the registration
+        // path. Without this the shop would exist with no owner and nobody
+        // could ever edit it.
+        $shop->update(['owner_user_id' => $user->id]);
+        $user->update([
+            'shop_id' => $shop->id,
+            'role' => \App\Enums\UserRole::OWNER->value,
+            'status' => \App\Enums\MembershipStatus::ACTIVE->value,
+        ]);
+
+        return response()->json(new ShopResource($shop->fresh()), 201);
     }
 
-    public function show(Shop $shop): JsonResponse
+    public function show(Request $request, Shop $shop): JsonResponse
     {
+        $this->abortUnlessOwnShop($request, $shop);
+
         return response()->json(new ShopResource($shop));
     }
 
     public function update(Request $request, Shop $shop): JsonResponse
     {
-        $role = strtolower(trim($request->user()->role ?? ''));
-        if ($role !== 'owner') {
+        $this->abortUnlessOwnShop($request, $shop);
+
+        if ((int) $shop->owner_user_id !== (int) $request->user()->id) {
             return response()->json(['message' => 'Only the shop owner can update shop data.'], 403);
         }
 
@@ -103,10 +128,30 @@ class ShopController extends Controller
         return response()->json(new ShopResource($shop));
     }
 
-    public function destroy(Shop $shop): JsonResponse
+    public function destroy(Request $request, Shop $shop): JsonResponse
     {
+        $this->abortUnlessOwnShop($request, $shop);
+
+        if ((int) $shop->owner_user_id !== (int) $request->user()->id) {
+            return response()->json(['message' => 'Only the shop owner can delete the shop.'], 403);
+        }
+
         $shop->delete();
 
         return response()->json(['message' => 'Shop deleted successfully.']);
+    }
+
+    /**
+     * Every route that takes a `{shop}` must answer only for the caller's own
+     * shop. 404 rather than 403: a 403 would confirm that a shop with that id
+     * exists, which the public directory does not need to leak any further.
+     */
+    private function abortUnlessOwnShop(Request $request, Shop $shop): void
+    {
+        abort_unless(
+            $request->user() !== null
+                && (int) $request->user()->shop_id === (int) $shop->id,
+            404
+        );
     }
 }

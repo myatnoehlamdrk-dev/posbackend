@@ -86,4 +86,23 @@ return [
 
     'reset_token_ttl_minutes' => env('RESET_TOKEN_TTL_MINUTES', 30),
 
+    /*
+    |--------------------------------------------------------------------------
+    | Shop Membership Approval
+    |--------------------------------------------------------------------------
+    |
+    | When on, an account that links to an existing shop starts as `pending`
+    | and cannot log in until the shop's owner or a manager approves it. The
+    | account that creates a shop is its owner immediately and is never
+    | affected.
+    |
+    | Kill switch, not a preference: set it false only while terminals are
+    | still moving to the build that has the approval screens, otherwise new
+    | members are stranded with nobody able to approve them.
+    |
+    */
+
+    'membership_approval' => env('MEMBERSHIP_APPROVAL', false),
+
+
 ];
