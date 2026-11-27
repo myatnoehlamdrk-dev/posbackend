@@ -8,6 +8,7 @@ use App\Models\Order;
 use App\Models\Product;
 use App\Models\Sale;
 use App\Models\SaleItem;
+use App\Models\User;
 use App\Repositories\Contracts\SaleRepositoryInterface;
 use App\Repositories\Contracts\StockRepositoryInterface;
 use App\Traits\StockOutNotifier;
@@ -22,7 +23,6 @@ class SaleService
     public function __construct(
         protected SaleRepositoryInterface $saleRepository,
         protected StockRepositoryInterface $stockRepository,
-        protected UserResolutionService $userResolutionService,
         protected OrderNumberService $orderNumberService,
         protected OrderItemService $orderItemService,
     ) {}
@@ -36,10 +36,13 @@ class SaleService
     {
         try {
             $sale = DB::transaction(function () use ($data, $userId) {
-                $resolvedUserId = $this->userResolutionService->resolveId(
-                    $data['userId'] ?? null,
-                    $data['userName'] ?? null
-                );
+                // The caller that creates the sale owns it. Resolving the
+                // owner from a display name mis-attributed sales whenever two
+                // accounts shared a name, hiding them from both shops.
+                $resolvedUserId = $userId;
+                $userName = $userId !== null
+                    ? (User::query()->whereKey($userId)->value('name') ?? ($data['userName'] ?? ''))
+                    : ($data['userName'] ?? '');
 
                 $convertedOrder = null;
                 if (!empty($data['orderId'])) {
@@ -51,7 +54,7 @@ class SaleService
 
                 $sale = $this->saleRepository->create([
                     'user_id' => $resolvedUserId,
-                    'user_name' => $data['userName'] ?? null,
+                    'user_name' => $userName,
                     'created_by' => $userId,
                     'voucher_no' => $data['voucherNo'] ?? null,
                     'order_id' => $data['orderId'] ?? null,
@@ -132,10 +135,10 @@ class SaleService
 
     public function update(array $data, Sale $sale, ?int $userId = null): JsonResponse
     {
-        $resolvedUserId = $data['userId'] ?? $sale->user_id;
-        if (array_key_exists('userName', $data)) {
-            $resolvedUserId = $this->userResolutionService->resolveId($resolvedUserId, $data['userName']) ?? $resolvedUserId;
-        }
+        // Ownership is fixed when the sale is created. A display name is not a
+        // stable identifier -- two accounts can share one -- so editing a sale
+        // must never re-point it to a different user.
+        $resolvedUserId = $sale->user_id;
 
         $productId = $data['productId'] ?? $sale->product_id;
         if (array_key_exists('productName', $data)) {

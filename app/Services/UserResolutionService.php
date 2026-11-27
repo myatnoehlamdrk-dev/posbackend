@@ -4,6 +4,11 @@ namespace App\Services;
 
 use App\Models\User;
 
+/**
+ * @deprecated Ownership must come from the authenticated account. Display names
+ * are not unique, so resolving an owner by name can attach a row to the wrong
+ * user (and therefore the wrong shop). Kept only for backwards compatibility.
+ */
 class UserResolutionService
 {
     /**

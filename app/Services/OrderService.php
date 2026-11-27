@@ -6,6 +6,7 @@ use App\Exceptions\InsufficientStockException;
 use App\Http\Resources\OrderResource;
 use App\Models\Order;
 use App\Models\Product;
+use App\Models\User;
 use App\Repositories\Contracts\OrderRepositoryInterface;
 use App\Repositories\Contracts\StockRepositoryInterface;
 use App\Traits\StockOutNotifier;
@@ -20,7 +21,6 @@ class OrderService
     public function __construct(
         protected OrderRepositoryInterface $orderRepository,
         protected StockRepositoryInterface $stockRepository,
-        protected UserResolutionService $userResolutionService,
         protected OrderNumberService $orderNumberService,
         protected OrderItemService $orderItemService,
     ) {}
@@ -30,20 +30,24 @@ class OrderService
         return response()->json(OrderResource::collection($this->orderRepository->list($request)));
     }
 
-    public function create(array $data): JsonResponse
+    public function create(array $data, int $authenticatedUserId): JsonResponse
     {
         try {
-            $order = DB::transaction(function () use ($data) {
-                $userId = $this->userResolutionService->resolveId(
-                    $data['userId'] ?? null,
-                    $data['userName'] ?? null
-                );
+            $order = DB::transaction(function () use ($data, $authenticatedUserId) {
+                // Ownership comes from the signed-in account, never from the
+                // client-supplied display name: names are not unique, so a
+                // name lookup can pin a new account's cart to a different
+                // user (and therefore a different shop), making it invisible
+                // in /orders and /sales.
+                $userId = $authenticatedUserId;
+                $userName = User::query()->whereKey($userId)->value('name')
+                    ?? ($data['userName'] ?? '');
 
                 $aggregated = $this->orderItemService->aggregate($data['items']);
 
                 $order = $this->orderRepository->create([
                     'user_id' => $userId,
-                    'user_name' => $data['userName'] ?? null,
+                    'user_name' => $userName,
                     'voucher_no' => $data['voucherNo'] ?? null,
                     'order_id' => $data['orderId'] ?? null,
                     'product_id' => $aggregated['product_ids'] ?: null,

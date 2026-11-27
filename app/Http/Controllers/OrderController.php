@@ -23,7 +23,7 @@ class OrderController extends Controller
 
     public function store(StoreOrderRequest $request): JsonResponse
     {
-        return $this->orderService->create($request->validated());
+        return $this->orderService->create($request->validated(), $request->user()->id);
     }
 
     public function show(Order $order): JsonResponse
