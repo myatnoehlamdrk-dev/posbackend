@@ -12,6 +12,7 @@ class PurchaseItemService
 {
     public function __construct(
         protected PurchaseItemRepositoryInterface $purchaseItemRepository,
+        protected OutflowService $outflowService,
     ) {}
 
     public function list(Request $request): JsonResponse
@@ -39,6 +40,11 @@ class PurchaseItemService
         // directly, so an item can never be written that no session can see.
         $purchaseItem = $this->purchaseItemRepository->create($data, $userId, $userId, $shopId);
 
+        // Purchases are one of the three ways stock enters the shop, so their
+        // spend belongs in the same outflow ledger as product creation and
+        // later stock additions.
+        $this->outflowService->recordPurchase($purchaseItem, $shopId);
+
         return response()->json(new PurchaseItemResource($purchaseItem), 201);
     }
 
@@ -52,12 +58,17 @@ class PurchaseItemService
         $data['updated_by'] = $userId;
         $updated = $this->purchaseItemRepository->update($data, $purchaseItem);
 
+        // The ledger stores an amount, not a pointer, so an edit has to be
+        // pushed through as well or finance keeps the old purchase cost.
+        $this->outflowService->syncPurchase($updated);
+
         return response()->json(new PurchaseItemResource($updated));
     }
 
     public function delete(PurchaseItem $purchaseItem): JsonResponse
     {
         $this->purchaseItemRepository->delete($purchaseItem);
+        $this->outflowService->forgetPurchase($purchaseItem);
 
         return response()->json(null, 204);
     }

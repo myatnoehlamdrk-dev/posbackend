@@ -17,6 +17,7 @@ class SaleItem extends Model
         'quantity',
         'unit_price',
         'subtotal',
+        'cost_price',
         'size',
         'color',
         'notes',
@@ -28,6 +29,7 @@ class SaleItem extends Model
         'quantity' => 'integer',
         'unit_price' => 'integer',
         'subtotal' => 'integer',
+        'cost_price' => 'float',
     ];
 
     public function sale(): BelongsTo

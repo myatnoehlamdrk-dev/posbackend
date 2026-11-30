@@ -99,7 +99,7 @@ class OperationFeeController extends Controller
             $row(['Transactions', $orders]);
             $row(['Units sold', $units]);
             $row(['Cost of goods sold (MMK)', number_format($cogs, 2, '.', '')]);
-            $row(['Purchase cost / outflow (MMK)', number_format($purchases, 2, '.', '')]);
+            $row(['Total outflow (MMK)', number_format($purchases, 2, '.', '')]);
             $row(['Gross profit (MMK)', number_format($grossProfit, 2, '.', '')]);
             $row(['Operation fees (MMK)', number_format($operationFees, 2, '.', '')]);
 

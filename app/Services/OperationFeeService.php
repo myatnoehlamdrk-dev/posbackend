@@ -128,6 +128,7 @@ class OperationFeeService
                 'sale_items.quantity',
                 'sale_items.unit_price',
                 'sale_items.subtotal',
+                'sale_items.cost_price',
                 'sale_items.size',
                 'sale_items.color',
                 'products.sku',
@@ -163,13 +164,17 @@ class OperationFeeService
                 $lineRevenue = (float) $row->unit_price * $quantity;
             }
 
+            $unitCost = $row->cost_price !== null
+                ? (float) $row->cost_price
+                : $this->variantUnitCost(
+                    $row->variants,
+                    $row->size,
+                    $row->color,
+                );
+
             $products[$key]['units'] += $quantity;
             $products[$key]['revenue'] += $lineRevenue;
-            $products[$key]['cost'] += $this->variantUnitCost(
-                $row->variants,
-                $row->size,
-                $row->color,
-            ) * $quantity;
+            $products[$key]['cost'] += $unitCost * $quantity;
         }
 
         $totalRevenue = 0.0;

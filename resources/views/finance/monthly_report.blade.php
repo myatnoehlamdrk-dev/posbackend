@@ -21,7 +21,7 @@
         <tr><td>Gross Profit</td><td>{{ number_format($grossProfit) }}</td></tr>
         <tr><td>Units Sold</td><td>{{ number_format($units) }}</td></tr>
         <tr><td>Transactions</td><td>{{ number_format($transactions) }}</td></tr>
-        <tr><td>Purchase Cost (Outflow)</td><td>{{ number_format($purchases) }}</td></tr>
+        <tr><td>Total Outflow</td><td>{{ number_format($purchases) }}</td></tr>
     </table>
 </body>
 </html>

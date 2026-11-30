@@ -6,10 +6,12 @@ use App\Exceptions\InsufficientStockException;
 use App\Http\Resources\SaleResource;
 use App\Models\Order;
 use App\Models\Product;
+use App\Models\PurchaseItem;
 use App\Models\Sale;
 use App\Models\SaleItem;
 use App\Repositories\Contracts\SaleRepositoryInterface;
 use App\Repositories\Contracts\StockRepositoryInterface;
+use App\Support\VariantCost;
 use App\Traits\StockOutNotifier;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -81,6 +83,14 @@ class SaleService
                         'quantity' => $item['quantity'],
                         'unit_price' => $item['unitPrice'],
                         'subtotal' => $item['subtotal'],
+                        // Snapshot the buying cost now: later product edits
+                        // must not rewrite the margin of a past sale.
+                        'cost_price' => $this->resolveCostPrice(
+                            $item['productId'] ?? null,
+                            $item['productName'] ?? null,
+                            $item['size'] ?? null,
+                            $item['color'] ?? null,
+                        ),
                         'size' => $item['size'] ?? null,
                         'color' => $item['color'] ?? null,
                         'notes' => $item['notes'] ?? null,
@@ -243,6 +253,43 @@ class SaleService
         }
 
         return response()->json(new \App\Http\Resources\SaleResource($sale->fresh()->load('saleItems')));
+    }
+
+    /**
+     * The buying cost to freeze onto a sale line.
+     *
+     * Prefer the matched variant's cost. If the product has no usable variant
+     * cost, fall back to the most recent purchase for that product, then to a
+     * purchase recorded under the same name (older purchase rows may not have
+     * a product id yet). Unknown costs stay at zero, which finance reports as
+     * an unknown margin rather than inventing a number.
+     */
+    private function resolveCostPrice(
+        ?int $productId,
+        ?string $productName,
+        ?string $size,
+        ?string $color,
+    ): float {
+        if ($productId !== null) {
+            $product = Product::find($productId);
+            $variantCost = VariantCost::unitCost($product?->variants, $size, $color);
+
+            if ($variantCost > 0) {
+                return $variantCost;
+            }
+        }
+
+        $purchase = PurchaseItem::query()
+            ->when(
+                $productId !== null,
+                fn ($query) => $query->where('product_id', $productId),
+                fn ($query) => $query->where('product_name', $productName),
+            )
+            ->orderByDesc('date')
+            ->orderByDesc('id')
+            ->first();
+
+        return (float) ($purchase?->unit_price ?? 0);
     }
 
     /**

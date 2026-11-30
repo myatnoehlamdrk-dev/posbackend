@@ -4,9 +4,12 @@ namespace App\Services;
 
 use App\Http\Resources\ProductResource;
 use App\Jobs\DeleteImgbbImageJob;
+use App\Models\OutflowEntry;
 use App\Models\PurchaseItem;
+use App\Models\User;
 use App\Repositories\Contracts\ProductRepositoryInterface;
 use App\Repositories\Contracts\SupplierRepositoryInterface;
+use App\Support\VariantCost;
 use App\Traits\StockOutNotifier;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -19,6 +22,7 @@ class ProductService
     public function __construct(
         protected ProductRepositoryInterface $productRepository,
         protected SupplierRepositoryInterface $supplierRepository,
+        protected OutflowService $outflowService,
     ) {}
 
     public function listForShop(Request $request): JsonResponse
@@ -49,7 +53,7 @@ class ProductService
         return response()->json(ProductResource::collection($products));
     }
 
-    public function create(array $data, ?int $userId = null): JsonResponse
+    public function create(array $data, ?int $userId = null, ?int $shopId = null): JsonResponse
     {
         $variants = $data['variants'] ?? null;
         $stock = $data['stock'] ?? null;
@@ -65,7 +69,7 @@ class ProductService
         $existingProduct = $this->productRepository->findByName($data['name']);
 
         if ($existingProduct) {
-            $this->mergeIntoExisting($existingProduct, $data, $stock, $supplierId, $variants);
+            $this->mergeIntoExisting($existingProduct, $data, $stock, $supplierId, $variants, $shopId, $userId);
             return response()->json(new ProductResource($existingProduct));
         }
 
@@ -92,6 +96,16 @@ class ProductService
 
         $this->linkPurchaseItem($data['purchaseItemId'] ?? null, $product->id);
 
+        // A product created from a purchase is already represented by that
+        // purchase's outflow row. Anything created directly with opening stock
+        // is a separate cash outflow.
+        $this->recordProductOpeningStock(
+            $product,
+            $data['purchaseItemId'] ?? null,
+            $shopId,
+            $userId,
+        );
+
         // A stocked product landing in a package ends its "empty" stretch.
         $this->clearRecoveryClaims($product);
 
@@ -104,7 +118,7 @@ class ProductService
         return response()->json(new ProductResource($product));
     }
 
-    public function update(array $data, \App\Models\Product $product, ?int $userId = null): JsonResponse
+    public function update(array $data, \App\Models\Product $product, ?int $userId = null, ?int $shopId = null): JsonResponse
     {
         $variants = $data['variants'] ?? null;
         $stock = $data['stock'] ?? null;
@@ -113,6 +127,7 @@ class ProductService
         }
 
         $oldStock = $product->stock ?? 0;
+        $oldVariants = is_array($product->variants) ? $product->variants : [];
         $newStock = $stock ?? $product->stock ?? 0;
 
         // Resolved before the update: once package_id changes, a lazy
@@ -168,6 +183,16 @@ class ProductService
             DeleteImgbbImageJob::dispatch($retiredImageDeleteUrl);
         }
 
+        $this->recordStockAddition(
+            $updated,
+            $oldVariants,
+            (int) $oldStock,
+            is_array($updatedVariants) ? $updatedVariants : [],
+            (int) $updated->stock,
+            $shopId,
+            $userId,
+        );
+
         $this->notifyIfStockOut($updated, $oldStock, (int) $updated->stock);
 
         if ($leftPackage) {
@@ -199,8 +224,15 @@ class ProductService
         return response()->json(null, 204);
     }
 
-    private function mergeIntoExisting(\App\Models\Product $product, array $data, ?int $stock, ?int $supplierId, ?array $variants): void
-    {
+    private function mergeIntoExisting(
+        \App\Models\Product $product,
+        array $data,
+        ?int $stock,
+        ?int $supplierId,
+        ?array $variants,
+        ?int $shopId = null,
+        ?int $userId = null,
+    ): void {
         $this->productRepository->incrementStock($product, $stock ?? 0);
         $this->clearRecoveryClaims($product);
 
@@ -232,6 +264,34 @@ class ProductService
         }
 
         $this->linkPurchaseItem($data['purchaseItemId'] ?? null, $product->id);
+
+        // A same-name create is a stock addition to the existing row. When it
+        // came from a purchase item that already carries the spend, skip it.
+        $purchaseItemId = $data['purchaseItemId'] ?? null;
+        $purchaseAlreadyCounted = !empty($purchaseItemId) && OutflowEntry::query()
+            ->where('source', OutflowEntry::SOURCE_PURCHASE)
+            ->where('source_id', $purchaseItemId)
+            ->exists();
+
+        if (!$purchaseAlreadyCounted) {
+            $added = (int) ($stock ?? 0);
+            if ($added > 0) {
+                $totalCost = VariantCost::totalCost($variants);
+                if ($totalCost <= 0) {
+                    $totalCost = VariantCost::averageCost($product->variants) * $added;
+                }
+
+                $this->recordOutflow(
+                    $shopId,
+                    $userId,
+                    OutflowEntry::SOURCE_STOCK_ADD,
+                    null,
+                    (int) $product->id,
+                    $added,
+                    $added > 0 ? $totalCost / $added : 0,
+                );
+            }
+        }
     }
 
     /**
@@ -268,6 +328,208 @@ class ProductService
         }
 
         return !empty($variants) ? 'variant' : 'simple';
+    }
+
+    /**
+     * Opening stock on a directly-created product is money that left the shop
+     * even though no purchase order exists. Products created from a purchase
+     * item are skipped: that purchase already has an outflow entry.
+     */
+    private function recordProductOpeningStock(
+        \App\Models\Product $product,
+        ?int $purchaseItemId,
+        ?int $shopId,
+        ?int $userId,
+    ): void {
+        if (!empty($purchaseItemId)) {
+            $purchaseAlreadyCounted = OutflowEntry::query()
+                ->where('source', OutflowEntry::SOURCE_PURCHASE)
+                ->where('source_id', $purchaseItemId)
+                ->exists();
+
+            if ($purchaseAlreadyCounted) {
+                return;
+            }
+        }
+
+        $stock = (int) $product->stock;
+        if ($stock <= 0) {
+            return;
+        }
+
+        $variants = is_array($product->variants) ? $product->variants : [];
+        $totalCost = VariantCost::totalCost($variants);
+        if ($totalCost <= 0) {
+            $totalCost = $this->fallbackUnitCost($product) * $stock;
+        }
+        if ($totalCost <= 0) {
+            return;
+        }
+
+        $this->recordOutflow(
+            $shopId,
+            $userId,
+            OutflowEntry::SOURCE_PRODUCT_CREATE,
+            (int) $product->id,
+            (int) $product->id,
+            $stock,
+            $totalCost / $stock,
+            $product->created_at,
+        );
+    }
+
+    /**
+     * A product PATCH can raise stock as well as edit details. Only positive
+     * quantity changes are outflows; sales and corrections are not.
+     */
+    private function recordStockAddition(
+        \App\Models\Product $product,
+        array $oldVariants,
+        int $oldStock,
+        array $newVariants,
+        int $newStock,
+        ?int $shopId,
+        ?int $userId,
+    ): void {
+        $maxAdded = $newStock - $oldStock;
+        if ($maxAdded <= 0) {
+            return;
+        }
+
+        $addedQuantity = 0;
+        $addedCost = 0.0;
+
+        if ($newVariants !== []) {
+            $oldByKey = [];
+            foreach ($oldVariants as $variant) {
+                if (!is_array($variant)) {
+                    continue;
+                }
+
+                $oldByKey[$this->variantKey($variant)] = [
+                    'quantity' => (int) ($variant['quantity'] ?? 0),
+                    'cost' => VariantCost::variantCost($variant),
+                ];
+            }
+
+            foreach ($newVariants as $variant) {
+                if (!is_array($variant)) {
+                    continue;
+                }
+
+                $key = $this->variantKey($variant);
+                $oldQuantity = (int) ($oldByKey[$key]['quantity'] ?? 0);
+                $delta = (int) ($variant['quantity'] ?? 0) - $oldQuantity;
+
+                if ($delta <= 0) {
+                    continue;
+                }
+
+                $unitCost = VariantCost::variantCost($variant);
+                if ($unitCost <= 0) {
+                    $unitCost = (float) ($oldByKey[$key]['cost'] ?? 0);
+                }
+                if ($unitCost <= 0) {
+                    $unitCost = $this->fallbackUnitCost($product);
+                }
+
+                $addedQuantity += $delta;
+                $addedCost += $delta * $unitCost;
+            }
+
+            // Renaming a variant (or otherwise reshuffling the rows) can make
+            // every new row look like an addition. Cap the result at the real
+            // stock increase, and value any remainder at the fallback cost.
+            if ($addedQuantity > $maxAdded) {
+                $addedCost *= $maxAdded / $addedQuantity;
+                $addedQuantity = $maxAdded;
+            } elseif ($addedQuantity < $maxAdded) {
+                $remainder = $maxAdded - $addedQuantity;
+                $addedCost += $remainder * $this->fallbackUnitCost($product);
+                $addedQuantity = $maxAdded;
+            }
+        } else {
+            // Simple products have no variant rows to carry a cost. Fall back
+            // to their latest purchase price when one exists.
+            $addedQuantity = $maxAdded;
+            $addedCost = $addedQuantity * $this->fallbackUnitCost($product);
+        }
+
+        if ($addedQuantity <= 0 || $addedCost <= 0) {
+            return;
+        }
+
+        $this->recordOutflow(
+            $shopId,
+            $userId,
+            OutflowEntry::SOURCE_STOCK_ADD,
+            null,
+            (int) $product->id,
+            $addedQuantity,
+            $addedCost / $addedQuantity,
+        );
+    }
+
+    private function fallbackUnitCost(\App\Models\Product $product): float
+    {
+        $cost = VariantCost::averageCost($product->variants);
+        if ($cost > 0) {
+            return $cost;
+        }
+
+        $cost = PurchaseItem::query()
+            ->where('product_id', $product->id)
+            ->orderByDesc('date')
+            ->orderByDesc('id')
+            ->value('unit_price');
+
+        if ($cost === null) {
+            $cost = PurchaseItem::query()
+                ->where('product_name', $product->name)
+                ->orderByDesc('date')
+                ->orderByDesc('id')
+                ->value('unit_price');
+        }
+
+        return (float) ($cost ?? 0);
+    }
+
+    private function recordOutflow(
+        ?int $shopId,
+        ?int $userId,
+        string $source,
+        ?int $sourceId,
+        ?int $productId,
+        int $quantity,
+        float $unitCost,
+        mixed $occurredAt = null,
+    ): void {
+        $resolvedShopId = $shopId;
+        if ($resolvedShopId === null && $userId !== null) {
+            $resolvedShopId = User::whereKey($userId)->value('shop_id');
+        }
+
+        if ($resolvedShopId === null) {
+            return;
+        }
+
+        $this->outflowService->record(
+            shopId: (int) $resolvedShopId,
+            source: $source,
+            sourceId: $sourceId,
+            productId: $productId,
+            quantity: $quantity,
+            unitCost: $unitCost,
+            occurredAt: $occurredAt ?? now(),
+            createdBy: $userId,
+        );
+    }
+
+    private function variantKey(array $variant): string
+    {
+        return trim((string) ($variant['size'] ?? ''))
+            .'|'
+            .trim((string) ($variant['color'] ?? ''));
     }
 
     private function linkPurchaseItem(?int $purchaseItemId, int $productId): void

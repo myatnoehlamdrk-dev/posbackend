@@ -32,7 +32,11 @@ class ProductController extends Controller
 
     public function store(StoreProductRequest $request): JsonResponse
     {
-        return $this->productService->create($request->validated(), $request->user()->id);
+        return $this->productService->create(
+            $request->validated(),
+            $request->user()->id,
+            $request->user()->shop_id,
+        );
     }
 
     public function show(Product $product): JsonResponse
@@ -42,7 +46,12 @@ class ProductController extends Controller
 
     public function update(UpdateProductRequest $request, Product $product): JsonResponse
     {
-        return $this->productService->update($request->validated(), $product, $request->user()->id);
+        return $this->productService->update(
+            $request->validated(),
+            $product,
+            $request->user()->id,
+            $request->user()->shop_id,
+        );
     }
 
     public function destroy(Product $product): JsonResponse

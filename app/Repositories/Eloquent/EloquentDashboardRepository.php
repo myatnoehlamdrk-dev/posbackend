@@ -8,6 +8,7 @@ use App\Models\PurchaseItem;
 use App\Models\Sale;
 use App\Repositories\Contracts\DashboardRepositoryInterface;
 use App\Repositories\Eloquent\Concerns\DashboardTableQueries;
+use App\Support\VariantCost;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -726,13 +727,27 @@ class EloquentDashboardRepository implements DashboardRepositoryInterface
 
     public function getSalesYears(int $shopId): array
     {
-        return Sale::whereHas('user', fn ($q) => $q->where('shop_id', $shopId))
+        $salesYears = Sale::whereHas('user', fn ($q) => $q->where('shop_id', $shopId))
             ->whereNotNull('created_at')
             ->select(DB::raw('YEAR(created_at) as year'))
             ->distinct()
-            ->orderByDesc('year')
-            ->pluck('year')
-            ->map(fn ($y) => (int)$y)
+            ->pluck('year');
+
+        // A year with spending but no sales still has a meaningful finance
+        // page, so the picker must offer it too.
+        $outflowYears = DB::table('outflow_entries')
+            ->where('shop_id', $shopId)
+            ->select(DB::raw('YEAR(occurred_at) as year'))
+            ->distinct()
+            ->pluck('year');
+
+        return $salesYears
+            ->merge($outflowYears)
+            ->filter(fn ($year) => $year !== null)
+            ->map(fn ($year) => (int) $year)
+            ->unique()
+            ->sortDesc()
+            ->values()
             ->all();
     }
 
@@ -770,26 +785,31 @@ class EloquentDashboardRepository implements DashboardRepositoryInterface
             ->map(fn ($v) => (int)$v)
             ->all();
 
-        // Purchase cost (outflow) per month.
-        $purchases = DB::table('purchase_items')
+        // Total cash outflow per month: purchases, opening stock on directly
+        // created products, and later stock additions. The ledger keeps the
+        // business date of each event, so a backdated purchase lands in the
+        // month it was actually paid for.
+        $purchases = DB::table('outflow_entries')
             ->where('shop_id', $shopId)
-            ->whereYear('created_at', $year)
-            ->select(DB::raw('MONTH(created_at) as month'), DB::raw('COALESCE(SUM(total_price), 0) as total'))
+            ->whereYear('occurred_at', $year)
+            ->select(DB::raw('MONTH(occurred_at) as month'), DB::raw('COALESCE(SUM(amount), 0) as total'))
             ->groupBy('month')
             ->pluck('total', 'month')
-            ->map(fn ($v) => (int)$v)
+            ->map(fn ($v) => (int) round((float) $v))
             ->all();
 
-        // COGS per month: variant cost_price * quantity for each sale item.
-        // Match variant by size+color. No product-level fallback.
+        // COGS per month: the cost snapshot taken when each line was sold.
+        // Older rows predate the snapshot, so they fall back to the current
+        // variant cost (reading both `costPrice` and legacy `cost_price`).
         $saleItems = DB::table('sale_items')
             ->join('sales', 'sale_items.sale_id', '=', 'sales.id')
             ->join('users', 'sales.user_id', '=', 'users.id')
-            ->join('products', 'sale_items.product_id', '=', 'products.id')
+            ->leftJoin('products', 'sale_items.product_id', '=', 'products.id')
             ->where('users.shop_id', $shopId)
             ->whereYear('sales.created_at', $year)
             ->select(
                 'sale_items.quantity',
+                'sale_items.cost_price',
                 'sale_items.size',
                 'sale_items.color',
                 DB::raw('MONTH(sales.created_at) as month'),
@@ -800,22 +820,18 @@ class EloquentDashboardRepository implements DashboardRepositoryInterface
         $cogs = [];
         foreach ($saleItems as $item) {
             $month = (int) $item->month;
-            $variants = json_decode($item->variants, true) ?? [];
-            $variantCost = 0;
-
-            foreach ($variants as $v) {
-                $sizeMatch = ($v['size'] ?? null) === $item->size || ($item->size === null && empty($v['size']));
-                $colorMatch = ($v['color'] ?? null) === $item->color || ($item->color === null && empty($v['color']));
-                if ($sizeMatch && $colorMatch && isset($v['cost_price'])) {
-                    $variantCost = (float) $v['cost_price'];
-                    break;
-                }
-            }
+            $unitCost = $item->cost_price !== null
+                ? (float) $item->cost_price
+                : VariantCost::unitCostFromJson(
+                    $item->variants,
+                    $item->size,
+                    $item->color,
+                );
 
             if (!isset($cogs[$month])) {
-                $cogs[$month] = 0;
+                $cogs[$month] = 0.0;
             }
-            $cogs[$month] += $item->quantity * $variantCost;
+            $cogs[$month] += (int) $item->quantity * $unitCost;
         }
 
         $months = [];
