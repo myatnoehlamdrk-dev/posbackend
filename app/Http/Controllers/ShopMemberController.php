@@ -6,13 +6,17 @@ use App\Enums\MembershipStatus;
 use App\Enums\UserRole;
 use App\Http\Resources\ShopMemberResource;
 use App\Mail\ShopMemberMail;
+use App\Models\Category;
 use App\Models\FcmToken;
+use App\Models\Package;
+use App\Models\Product;
+use App\Models\ShopRole;
 use App\Models\User;
+use App\Services\DashboardService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
-use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
 /**
@@ -25,9 +29,12 @@ use Illuminate\Validation\ValidationException;
  *
  * Who may do what:
  *  - owner: approve, reject, change roles, disable, remove, assign manager;
- *  - manager: approve, reject, change/disable/remove cashiers and viewers, but
- *    cannot promote anyone to manager and cannot touch another manager or the
- *    owner.
+ *  - manager: approve, reject, change/disable/remove cashiers, viewers and
+ *    custom-role members, but cannot promote anyone to manager and cannot
+ *    touch another manager or the owner.
+ *
+ * Custom roles (see ShopRoleController) are labels. They are assignable here
+ * but never satisfy `canApproveMembers()`, so they grant no team authority.
  */
 class ShopMemberController extends Controller
 {
@@ -61,10 +68,8 @@ class ShopMemberController extends Controller
 
         $members = (clone $query)
             ->where(function ($q): void {
-                $q->whereIn('status', [
-                    MembershipStatus::ACTIVE->value,
-                    MembershipStatus::REJECTED->value,
-                ])->orWhereNull('status');
+                $q->where('status', MembershipStatus::ACTIVE->value)
+                    ->orWhereNull('status');
             })
             ->orderBy('created_at')
             ->orderBy('id')
@@ -73,6 +78,9 @@ class ShopMemberController extends Controller
         return response()->json([
             'pending' => ShopMemberResource::collection($pending)->resolve($request),
             'members' => ShopMemberResource::collection($members)->resolve($request),
+            // Sent with the list so the screen can render its role pickers in
+            // the same round trip as the members.
+            'roles' => ShopRole::catalogue($actor->shop_id),
             'counts' => [
                 'pending' => $pending->count(),
                 'active' => $members
@@ -89,7 +97,7 @@ class ShopMemberController extends Controller
         $this->ensureTargetManageable($actor, $user);
 
         $data = $request->validate([
-            'role' => ['required', Rule::in(self::ASSIGNABLE_ROLES)],
+            'role' => ['required', 'string', 'max:60'],
         ]);
 
         if (! $user->isPendingMember()) {
@@ -98,11 +106,11 @@ class ShopMemberController extends Controller
             ]);
         }
 
-        $this->ensureRoleAssignable($actor, $data['role']);
+        $role = $this->resolveAssignableRole($actor, $data['role']);
 
         $user->update([
             'status' => MembershipStatus::ACTIVE->value,
-            'role' => $data['role'],
+            'role' => $role,
             'active_status' => true,
             // Approving does not touch verification: the member still has to
             // confirm their email before login clears the `is_verified` gate.
@@ -111,7 +119,7 @@ class ShopMemberController extends Controller
         // Any token issued before the decision carries the old authority.
         $user->tokens()->delete();
 
-        $this->sendMail(ShopMemberMail::PURPOSE_APPROVED, $user, $data['role']);
+        $this->sendMail(ShopMemberMail::PURPOSE_APPROVED, $user, $role);
 
         return response()->json(
             (new ShopMemberResource($user->fresh()))->resolve($request)
@@ -143,7 +151,7 @@ class ShopMemberController extends Controller
         $this->ensureTargetManageable($actor, $user);
 
         $data = $request->validate([
-            'role' => ['sometimes', Rule::in(self::ASSIGNABLE_ROLES)],
+            'role' => ['sometimes', 'string', 'max:60'],
             'active_status' => ['sometimes', 'boolean'],
         ]);
 
@@ -156,8 +164,7 @@ class ShopMemberController extends Controller
         $changes = [];
 
         if (array_key_exists('role', $data)) {
-            $this->ensureRoleAssignable($actor, $data['role']);
-            $changes['role'] = $data['role'];
+            $changes['role'] = $this->resolveAssignableRole($actor, $data['role']);
         }
 
         if (array_key_exists('active_status', $data)) {
@@ -189,6 +196,50 @@ class ShopMemberController extends Controller
         $actor = $this->actorOrFail($request);
         $user = $this->memberOrFail($actor, $user);
         $this->ensureTargetManageable($actor, $user);
+
+        // The member's private ("self") categories and their packages belong to
+        // them alone, so they must not linger in the dashboard after the account
+        // is removed. Detach the products first: without a package they fall
+        // into the "Uncategorized" bucket, which the shop-wide product scope
+        // already exposes to every member (and therefore to quick sale).
+        $privateCategoryIds = Category::query()
+            ->where('user_id', $user->id)
+            ->whereHas('inventory', fn ($q) => $q->where('type', 'self'))
+            ->pluck('id');
+
+        if ($privateCategoryIds->isNotEmpty()) {
+            $privatePackageIds = Package::query()
+                ->whereIn('category_id', $privateCategoryIds)
+                ->pluck('id');
+
+            if ($privatePackageIds->isNotEmpty()) {
+                Product::query()
+                    ->whereIn('package_id', $privatePackageIds)
+                    ->update([
+                        'package_id' => null,
+                        'created_by' => $actor->id,
+                    ]);
+
+                Package::query()
+                    ->whereIn('id', $privatePackageIds)
+                    ->update(['active' => false]);
+            }
+
+            Category::query()
+                ->whereIn('id', $privateCategoryIds)
+                ->update(['active' => false]);
+        }
+
+        // Re-attribute every remaining product the member created to the actor
+        // so the orphan scope keeps resolving it to this shop even after the
+        // removed account is eventually deleted.
+        Product::query()
+            ->where('created_by', $user->id)
+            ->update(['created_by' => $actor->id]);
+
+        // These are bulk query updates, so no model events fire to invalidate
+        // the dashboard's cached category/package/product counts.
+        DashboardService::bust();
 
         $this->deactivate($user, MembershipStatus::REJECTED);
 
@@ -255,6 +306,37 @@ class ShopMemberController extends Controller
                 'Only the shop owner can assign the manager role.'
             );
         }
+    }
+
+    /**
+     * Accept a built-in assignable role or one the actor's shop defined.
+     *
+     * Custom roles carry no extra authority; they are only a label on the
+     * member. Keeping this check per shop also stops a request from assigning
+     * a role that exists in a different shop.
+     */
+    private function resolveAssignableRole(User $actor, string $raw): string
+    {
+        $role = strtolower(trim($raw));
+
+        if (in_array($role, self::ASSIGNABLE_ROLES, true)) {
+            $this->ensureRoleAssignable($actor, $role);
+
+            return $role;
+        }
+
+        $exists = ShopRole::query()
+            ->where('shop_id', $actor->shop_id)
+            ->where('name', $role)
+            ->exists();
+
+        if (! $exists) {
+            throw ValidationException::withMessages([
+                'role' => ['Choose a role that belongs to this shop.'],
+            ]);
+        }
+
+        return $role;
     }
 
     private function deactivate(User $user, MembershipStatus $status): void

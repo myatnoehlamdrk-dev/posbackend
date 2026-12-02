@@ -96,13 +96,13 @@ return [
     | account that creates a shop is its owner immediately and is never
     | affected.
     |
-    | Kill switch, not a preference: set it false only while terminals are
-    | still moving to the build that has the approval screens, otherwise new
-    | members are stranded with nobody able to approve them.
+    | Kill switch, not a preference: it is on by default because a linked
+    | account must never see a shop's data before that shop approves it. Turn
+    | it off only while terminals are still moving to the build that has the
+    | approval screens; leaving it off re-opens that hole.
     |
     */
 
-    'membership_approval' => env('MEMBERSHIP_APPROVAL', false),
-
+    'membership_approval' => env('MEMBERSHIP_APPROVAL', true),
 
 ];

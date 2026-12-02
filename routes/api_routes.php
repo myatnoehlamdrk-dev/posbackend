@@ -49,6 +49,13 @@ if (! function_exists('pos_define_api_routes')) {
                 Route::patch('{user}', [App\Http\Controllers\ShopMemberController::class, 'update']);
                 Route::delete('{user}', [App\Http\Controllers\ShopMemberController::class, 'destroy']);
             });
+
+            // The shop's own role catalogue, on top of the built-in three.
+            Route::prefix('shop/roles')->group(function () {
+                Route::get('/', [App\Http\Controllers\ShopRoleController::class, 'index']);
+                Route::post('/', [App\Http\Controllers\ShopRoleController::class, 'store']);
+                Route::delete('{role}', [App\Http\Controllers\ShopRoleController::class, 'destroy']);
+            });
             Route::apiResource('packages', App\Http\Controllers\PackageController::class);
             Route::get('products/search', [App\Http\Controllers\ProductController::class, 'search']);
             Route::get('products/latest', [App\Http\Controllers\ProductController::class, 'latest']);
