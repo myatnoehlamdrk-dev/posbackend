@@ -23,6 +23,7 @@ class Feedback extends Model
         'shop_id',
         'type',
         'message',
+        'rating',
     ];
 
     public function user(): BelongsTo

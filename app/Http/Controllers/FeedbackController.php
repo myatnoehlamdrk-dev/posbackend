@@ -13,6 +13,16 @@ class FeedbackController extends Controller
         private readonly FeedbackService $feedbackService,
     ) {}
 
+    /**
+     * Public marketing feed: the latest real feedback submitted in the app.
+     * Unauthenticated by design; it exposes only a display name, shop name,
+     * message and timestamp.
+     */
+    public function publicIndex(): JsonResponse
+    {
+        return $this->feedbackService->listPublic();
+    }
+
     public function index(Request $request): JsonResponse
     {
         $request->validate([

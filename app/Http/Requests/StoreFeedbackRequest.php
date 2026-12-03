@@ -22,6 +22,7 @@ class StoreFeedbackRequest extends FormRequest
                 Feedback::TYPE_BUG_REPORT,
             ])],
             'message' => ['required', 'string', 'min:3', 'max:2000'],
+            'rating' => ['nullable', 'integer', 'min:1', 'max:5'],
         ];
     }
 }

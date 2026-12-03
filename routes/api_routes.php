@@ -33,6 +33,7 @@ if (! function_exists('pos_define_api_routes')) {
         });
 
         Route::get('shops', [App\Http\Controllers\ShopController::class, 'index']);
+        Route::get('public/testimonials', [App\Http\Controllers\FeedbackController::class, 'publicIndex']);
 
         Route::middleware('auth:sanctum')->group(function () {
             Route::apiResource('suppliers', App\Http\Controllers\SupplierController::class);

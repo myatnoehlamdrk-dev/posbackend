@@ -15,6 +15,38 @@ class FeedbackService
         protected FeedbackRepositoryInterface $feedbackRepository,
     ) {}
 
+    /**
+     * The newest feedback the app's own users sent, for the public marketing
+     * carousel. Bug reports are left out because they often describe internal
+     * details; comments and suggestions are the public-facing feedback.
+     */
+    public function listPublic(): JsonResponse
+    {
+        $items = Feedback::query()
+            ->with(['user:id,name', 'shop:id,shop_name'])
+            ->whereIn('type', [Feedback::TYPE_COMMENT, Feedback::TYPE_SUGGESTION])
+            ->whereRaw('LENGTH(TRIM(message)) > 0')
+            ->latest('id')
+            ->limit(10)
+            ->get()
+            ->map(static function (Feedback $feedback): array {
+                return [
+                    'id' => (string) $feedback->id,
+                    'type' => $feedback->type,
+                    'message' => (string) $feedback->message,
+                    'rating' => (int) ($feedback->rating ?? 5),
+                    'name' => (string) ($feedback->user?->name ?? ''),
+                    'shopName' => (string) ($feedback->shop?->shop_name ?? ''),
+                    'createdAt' => $feedback->created_at?->toISOString(),
+                ];
+            })
+            ->values();
+
+        return response()
+            ->json(['data' => $items])
+            ->header('Cache-Control', 'public, max-age=60');
+    }
+
     public function listForShop(Request $request): JsonResponse
     {
         $paginator = $this->feedbackRepository->listForShop($request);
@@ -46,6 +78,7 @@ class FeedbackService
             'shop_id' => $shopId,
             'type' => $data['type'] ?? Feedback::TYPE_COMMENT,
             'message' => $data['message'],
+            'rating' => $data['rating'] ?? 5,
         ]);
 
         // Acknowledgement only: the push is queued after the row exists so
